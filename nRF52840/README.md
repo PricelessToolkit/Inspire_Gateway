@@ -49,12 +49,14 @@ the five-byte address explicitly. The nRF begins listening immediately at boot.
 The modem keeps a pointer to the active runtime plugin. A plugin provides its
 packet structure, payload/repeat limits, RF register configuration, address,
 S1, packet interval, burst gap, and small TX/RX helpers. It does not contain
-Wi-Fi, MQTT, light profiles, learned commands, or application payload decoding.
+Wi-Fi, MQTT, light profiles, learned commands, or light state.
 
 To add a protocol, create another header under `src/protocols/` with the same
 interface as `gdansk_inspire.h`, then register it in `src/protocol_registry.h`.
-The protocol named by the latest TX becomes the active listening protocol after
-that transmission. This does not scan several channels simultaneously.
+`SCAN ON` alternates the receiver between the two configured protocol channels
+in 16 ms intervals. It sends no RF. `SCAN OFF` restores the last TX protocol
+(or Gdansk at boot). The ESP32 manages this mode for discovery and reception
+of enrolled long-frame profiles.
 
 Every distinct RF protocol gets its own file; protocol implementations are
 never combined by brand. Plugin IDs and filenames use lowercase
@@ -105,8 +107,7 @@ Fields:
   fingerprint or a complete 188-byte radio body.
 
 The nRF activates the named plugin, prepares and sends its RF frame, and then
-listens using the same plugin. That remains the active listening protocol until
-another valid TX names a protocol. At cold boot, the registry default is
+listens using the same plugin. Dual-channel scanning resumes after TX if enabled. At cold boot, the registry default is
 `gdansk_inspire` and reception begins immediately.
 
 The nRF sends **no command responses**: no READY, OK, TX_START, TX_DONE, status,
@@ -155,11 +156,16 @@ Only actual received RF packets are written by the nRF:
 RX protocol=gdansk_inspire time_us=150695312 rssi=-52 address=55E96499B5 len=12 s1=5 payload=9A62EB6F8D8DA80FA1827D58
 ```
 
-USB Serial prints every address-matched RF packet for diagnostics. Hardware UART
-prints only the first packet in a receive burst, so the ESP normally receives
-one line per physical press. A gap of at least 50 ms begins a new burst; native
-packets inside one press are only 3.90625 ms apart. The ESP validates the first
-packet's application CRC and extracts its profile and action.
+USB Serial mirrors address-matched packets when its output buffer has room.
+Unknown frames are forwarded after a 50 ms gap for raw diagnostics. The Gdansk plugin additionally checks each packet's shape and
+application CRC and forwards the first valid copy for each new combination
+of profile, action and press counter. A quick tap can interrupt a previous
+burst without any silence. A corrupt first copy cannot hide the next valid
+one. Changes to countdown or CRC alone do not start a new press. The
+long-frame plugin forwards changed known actions immediately. A 150 ms gap
+separates repeated presses of the same long-frame button. This groups both
+parts of an adjustment tap. Identical presses with a shorter quiet gap can
+merge because this protocol has no decoded press counter.
 
 The nRF is in receive mode after boot and automatically returns to receive mode
 whenever it finishes transmitting.
@@ -212,3 +218,14 @@ arduino-cli compile --fqbn adafruit:nrf52:feather52840 Inspire_Gateway/nRF52840
 arduino-cli upload -p /dev/ttyACM0 \
   --fqbn adafruit:nrf52:feather52840 Inspire_Gateway/nRF52840
 ```
+
+To run the Gdansk and 2ANO4 press-filter regression tests from the repository root:
+
+```sh
+g++ -std=c++17 -Wall -Wextra -Werror tests/nrf_presses.cpp -o /tmp/inspire-nrf-presses
+/tmp/inspire-nrf-presses
+```
+
+The test covers uninterrupted taps, interleaved profiles, a corrupt first
+packet, changing burst countdowns, press-counter and timer rollover, and
+the two groups in one long-frame adjustment tap.

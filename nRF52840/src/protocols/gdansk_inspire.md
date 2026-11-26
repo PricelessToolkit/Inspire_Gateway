@@ -102,7 +102,8 @@ These complete packets use countdown 500 and include the CRC:
 
 The implementation is [`gdansk_inspire.h`](gdansk_inspire.h). It configures the nRF52840
 RADIO registers, packet layout, address, timing, repeat limits, and receive-burst
-gap. It does not decode button fields or generate payloads.
+gap. The receive filter uses the validated profile, action and press counter
+to recognize new presses. Transmission replays the supplied payload unchanged.
 
 Transmit with:
 
@@ -110,9 +111,12 @@ Transmit with:
 TX protocol=gdansk_inspire address=55E96499B5 repeat=50 payload=9A62EB6F8D8DA80FA1827D58
 ```
 
-Selecting `gdansk_inspire` for TX also leaves it active for reception afterwards.
-It is the boot-default protocol. USB receives every matching RF packet, while
-hardware UART receives only the first packet after at least 50 ms of RF silence.
+Gdansk is the boot-default protocol. A Gdansk transmission selects it for
+reception when scanning is off. USB mirrors matching RF packets as buffer
+space permits. UART forwards the
+first packet after at least 50 ms of silence, plus the first CRC-valid packet
+of a new press even within uninterrupted radio traffic. The press key is the
+profile, action and eight-bit press identifier for the active RF address.
 
 The TX command always states the five-byte RF address. Known remotes use
 `55E96499B5`; their four-byte payload prefixes distinguish individual profiles.

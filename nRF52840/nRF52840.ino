@@ -36,7 +36,11 @@ bool transmitting = false;
 uint32_t receivedPackets = 0;
 uint32_t transmittedPackets = 0;
 uint32_t ledOffAt = 0;
-uint32_t lastReceivedPacketUs = 0;
+// Preserve burst timing separately while listening on alternating channels.
+uint32_t lastGdanskUs = 0, lastLongUs = 0;
+bool scanEnabled = false;
+uint32_t dwellStartedUs = 0;
+const RadioProtocol *preferredProtocol = nullptr;
 bool dumpNextReceivedPacket = false;
 bool dumpEveryReceivedBurst = false;
 
@@ -52,7 +56,8 @@ void emitLine(bool sendToUart, const char *format, ...) {
     Serial1.write(reinterpret_cast<const uint8_t *>(output), length);
     Serial1.write('\n');
   }
-  if (USB_MIRROR_ENABLED && Serial) {
+  // An open but stalled USB terminal must not hold the radio out of RX.
+  if (USB_MIRROR_ENABLED && Serial && Serial.availableForWrite() >= int(length + 1)) {
     Serial.write(reinterpret_cast<const uint8_t *>(output), length);
     Serial.write('\n');
   }
@@ -105,6 +110,21 @@ void armReceiver() {
   listening = true;
 }
 
+void listenOn(const RadioProtocol *protocol) {
+  activeProtocol = protocol;
+  configureRadioRegisters();
+  armReceiver();
+  dwellStartedUs = micros();
+}
+
+void serviceReceiveScan() {
+  // 16 ms fits several repeats on either channel and stays below the 50 ms
+  // receive gap. Switching only changes RX registers; it never transmits.
+  if (!scanEnabled || uint32_t(micros() - dwellStartedUs) < 16000) return;
+  listenOn(activeProtocol == defaultProtocol() ? &Fcc2ano425w2r4gProtocol::plugin()
+                                               : defaultProtocol());
+}
+
 void processReceivedPacket() {
   if (!listening || !NRF_RADIO->EVENTS_END) return;
   while (!NRF_RADIO->EVENTS_DISABLED) {}
@@ -128,6 +148,7 @@ void processReceivedPacket() {
   receiveLed(true);
   ledOffAt = millis() + RX_LED_TIME_MS;
   const uint32_t receivedAtUs = micros();
+  auto &lastReceivedPacketUs = activeProtocol == defaultProtocol() ? lastGdanskUs : lastLongUs;
   const bool firstInBurst = !lastReceivedPacketUs ||
       uint32_t(receivedAtUs - lastReceivedPacketUs) >=
           activeProtocol->uartBurstGapUs;
@@ -152,7 +173,9 @@ void processReceivedPacket() {
     Serial.println(rawHex);
     dumpNextReceivedPacket = false;
   }
-  emitLine(firstInBurst,
+  const bool forward = activeProtocol->forwardRx
+      ? activeProtocol->forwardRx(received, firstInBurst, receivedAtUs) : firstInBurst;
+  emitLine(forward,
            "RX protocol=%s time_us=%lu rssi=%d address=%s len=%u s1=%u payload=%s",
            activeProtocol->name, (unsigned long)receivedAtUs, rssi,
            activeProtocol->addressText, length, s1, payloadHex);
@@ -255,6 +278,7 @@ void handleTxCommand(char *save) {
   if (!requestedProtocol->setAddress ||
       !requestedProtocol->setAddress(address, addressLength)) return;
 
+  preferredProtocol = requestedProtocol;
   activeProtocol = requestedProtocol;
   transmitting = true;
   ledOffAt = 0;
@@ -277,8 +301,7 @@ void handleTxCommand(char *save) {
   receiveLed(false);
   // A protocol may use a TX-only packet layout. Restore its normal receiver
   // configuration before returning to listen mode.
-  configureRadioRegisters();
-  armReceiver();
+  listenOn(preferredProtocol);
 }
 
 void handleCommand(char *line) {
@@ -287,6 +310,13 @@ void handleCommand(char *line) {
   if (!command || !*command) return;
   if (!strcasecmp(command, "TX")) {
     handleTxCommand(save);
+  } else if (!strcasecmp(command, "SCAN")) {
+    const char *mode = strtok_r(nullptr, " ", &save);
+    if (mode && !strcmp(mode, "ON")) scanEnabled = true;
+    if (mode && !strcmp(mode, "OFF")) {
+      scanEnabled = false;
+      if (activeProtocol != preferredProtocol) listenOn(preferredProtocol);
+    }
   } else if (!strcasecmp(command, "DUMP_RX")) {
     dumpNextReceivedPacket = true;
   } else if (!strcasecmp(command, "DUMP_RX_ALL")) {
@@ -323,14 +353,14 @@ void setup() {
   Serial1.setPins(UART_RX_ARDUINO_PIN, UART_TX_ARDUINO_PIN);
   Serial1.begin(UART_BAUD);
   delay(50);
-  activeProtocol = defaultProtocol();
-  configureRadioRegisters();
-  armReceiver();
+  preferredProtocol = defaultProtocol();
+  listenOn(preferredProtocol);
 }
 
 void loop() {
   processReceivedPacket();
   processInput(Serial1, uartInput);
+  serviceReceiveScan();
   if (USB_MIRROR_ENABLED && Serial) processInput(Serial, usbInput);
 
   if (ledOffAt && int32_t(millis() - ledOffAt) >= 0) {

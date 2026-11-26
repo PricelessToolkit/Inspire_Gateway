@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "protocol_interface.h"
+#include "gdansk_press_filter.h"
 
 // Runtime nRF radio plugin for the reverse-engineered Inspire ceiling
 // lights. It owns every protocol/RF-specific value; the main modem owns UART,
@@ -46,8 +47,19 @@ struct GdanskInspireProtocol {
     return text;
   }
 
+  static Gdansk::PressFilter &pressFilter() {
+    static Gdansk::PressFilter filter;
+    return filter;
+  }
+
+  static bool forwardRx(const ReceivedPacketView &frame, bool firstInBurst, uint32_t nowUs) {
+    return pressFilter().forward(radioAddress(), frame.payload, frame.length,
+                                 frame.s1, firstInBurst, nowUs);
+  }
+
   static bool setAddress(const uint8_t *address, size_t length) {
     if (!address || length != 5) return false;
+    if (memcmp(radioAddress(), address, 5)) pressFilter() = {};
     memcpy(radioAddress(), address, 5);
     for (size_t index = 0; index < 5; ++index)
       snprintf(radioAddressText() + index * 2, 3, "%02X", address[index]);
@@ -119,7 +131,7 @@ struct GdanskInspireProtocol {
     static const RadioProtocol definition = {
         NAME, radioAddressText(), 5, MAX_PAYLOAD_BYTES, MAX_REPEAT_COUNT,
         PACKET_INTERVAL_NS, UART_BURST_GAP_US, setAddress, configureRadio,
-        acceptsPayload, prepareTransmit, nullptr, receivedPacket};
+        acceptsPayload, prepareTransmit, nullptr, receivedPacket, forwardRx};
     return definition;
   }
 };

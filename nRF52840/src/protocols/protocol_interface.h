@@ -35,4 +35,6 @@ struct RadioProtocol {
   // modem's normal single-packet transmitter.
   void (*transmitPrepared)(RadioPacketBuffer &);
   ReceivedPacketView (*receivedPacket)(const RadioPacketBuffer &);
+  // Optional press-aware UART filtering. Other plugins use the silence gap.
+  bool (*forwardRx)(const ReceivedPacketView &, bool firstInBurst, uint32_t nowUs);
 };

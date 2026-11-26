@@ -19,16 +19,63 @@ you can also buy me a coffee.
 
 # Inspire Gateway
 
-Inspire Gateway is an open-source RF-to-MQTT bridge that connects 2.4 GHz
-Inspire ceiling lights and their handheld remotes to Home Assistant. It lets
-you control the lights by publishing MQTT commands while also turning the
-original remotes into general-purpose controllers for automations, scenes, and
-other smart-home devices. I created this project because Inspire lights with
+Inspire Gateway learns commands from Gdansk and supported 2ANO4 remotes and
+exposes each learned profile as a separate device in Home Assistant through
+MQTT discovery. Use the light and buttons to control a lamp, or use physical
+remote presses to trigger scenes and automations.
+
+I created this project because Inspire lights with
 RF remotes cost roughly half as much as comparable Zigbee models, yet this
 gateway gives them similar smart-home functionality. This repository is
 intended for DIY enthusiasts who want to build or customize their own gateway.
 In the future, I also plan to develop an RF module that brings the same
 functionality to my [CapiBridge gateway](https://github.com/PricelessToolkit/CapiBridge).
+
+## Home Assistant
+
+1. Connect the gateway to the MQTT broker used by Home Assistant and enable MQTT discovery.
+2. Open **Settings → Devices & services → MQTT**, select **Inspire-Gateway**, and turn on **RF Learning**.
+3. Tap ON, OFF, brightness up, brightness down, warmer, colder and Default once each. Learning turns off after five minutes. Saved commands survive a reboot, and learning starts off.
+
+Gdansk profiles appear as `Inspire <profile ID>`. The documented long-frame remote appears as **Inspire 2ANO4**. Both expose the same entities:
+
+| Entity | What it does |
+|---|---|
+| **Light (estimated)** | Turns the lamp on or off. Appears once both ON and OFF are learned. |
+| **Brightness +**, **Brightness -**, **Warmer**, **Colder**, **Default** | Each button appears when its command is learned. |
+| **Remote** | Reports each physical button press for use in automations. |
+| **RF RSSI** | Shows the last received signal strength for that remote. |
+
+Quick physical ON/OFF taps update the light estimate even with learning off.
+The lamp does not report its actual state. The gateway also exposes network,
+memory and RF diagnostics, uptime, and learned profile and command counts.
+
+The gateway scans both channels during learning and continues scanning while
+a 2ANO4 profile is stored. For 2ANO4, the gateway recognizes the
+seven documented button codes at address `4E22C32B40`. Remotes sending these
+same codes share one profile. Raw MQTT RX and TX remain available. [MQTT topic reference](esp32/README.md#home-assistant-discovery)
+
+### Turning off several lights
+
+When using the dashboard to turn off several lights on the same gateway,
+leave **600 ms (0.6 seconds) between taps**. If all the lights are Gdansk,
+**250 ms** is enough. The gateway transmits one RF command at a time and
+drops commands that arrive while the transmitter is busy.
+
+For an “all off” script or automation, target one light per action and insert
+a delay between actions. Replace the example entity IDs with your own.
+
+```yaml
+sequence:
+  - action: light.turn_off
+    target: {entity_id: light.kitchen}
+  - delay: {milliseconds: 600}
+  - action: light.turn_off
+    target: {entity_id: light.hall}
+  - delay: {milliseconds: 600}
+  - action: light.turn_off
+    target: {entity_id: light.bedroom}
+```
 
 ## Interface preview
 
@@ -71,16 +118,25 @@ Click a photo to view it at full size.
 
 ## Features
 
-- Receives the first packet of each physical remote-control burst.
-- Publishes decoded RX data to MQTT as JSON.
-- Creates one Home Assistant MQTT device automatically.
-- Exposes the useful decoded RX fields as individual Home Assistant sensors.
-- Reports the ESP32's Wi-Fi RSSI as a diagnostic sensor.
-- Provides a responsive one-page web dashboard for status, RX monitoring,
-  transmitting commands, and configuration.
-- Replays known commands by publishing one JSON message to MQTT.
-- Buffers up to eight RX messages while MQTT is disconnected.
-- Supports protocol plugins without mixing RF-specific code into the gateway.
+- Learns Gdansk and supported 2ANO4 remotes and discovers their lights, controls and events in Home Assistant.
+- Publishes decoded packets as JSON and accepts raw MQTT commands for replay.
+- Provides a web dashboard for configuration, RF monitoring and manual transmission.
+- Buffers up to eight raw RX events while MQTT is offline.
+
+## 📣 Updates, Bugfixes, and Breaking Changes
+
+**26.11.2026 — Firmware 1.2.0**
+
+- Added all seven commands for the documented `2ANO4-25W2R4G` remote. Update both boards, then use **RF Learning** to add **Inspire 2ANO4** alongside existing Gdansk profiles.
+- Fixed duplicate Home Assistant events when a single 2ANO4 adjustment tap sends two groups of packets.
+
+**26.11.2026 — Gdansk remote learning and Home Assistant discovery**
+
+- Added a five-minute RF Learning switch that saves all seven Gdansk commands across reboots.
+- Each learned remote now appears as a Home Assistant device with an estimated ON/OFF light, five adjustment buttons, remote press events and RF signal strength. Controls appear as their commands are learned.
+- Added gateway diagnostics for IP address, signal strength, uptime, free heap, and learned profile and command counts.
+- Fixed missed quick taps in the nRF52840 firmware. Physical ON/OFF presses now update the light estimate even with learning off.
+- **Upgrading from 1.0:** Discovery IDs now include the gateway MAC address. Check entity references in dashboards and automations after upgrading. Existing raw MQTT topics and JSON payloads remain compatible.
 
 ## Supported RF protocols
 
@@ -167,7 +223,7 @@ The default MQTT topics are:
 | Receive decoded RF data | `inspire-gateway/rx` | No |
 | ESP32 Wi-Fi signal | `inspire-gateway/rssi` | Yes |
 | Gateway availability | `inspire-gateway/availability` | Yes |
-| Home Assistant discovery | `homeassistant/device/inspire-gateway/config` | Yes |
+| Home Assistant discovery | `homeassistant/device/inspire_gateway_<MAC>/config` | Yes |
 
 ## Web interface
 
@@ -191,36 +247,6 @@ The responsive one-page dashboard provides:
 The web interface uses the existing Wi-Fi connection only. It does not create
 an access point or captive portal. Password values are never returned by its
 settings API; leaving a password box empty keeps the currently stored value.
-
-## Home Assistant
-
-MQTT discovery is enabled by default. After the ESP32 connects, Home Assistant
-creates one device named **Inspire-Gateway**.
-
-The normal Sensors section contains:
-
-- Action
-- Address
-- Button
-- Check
-- Counter
-- Calculated CRC
-- Received CRC
-- Payload Length
-- Payload
-- Prefix
-- Protocol
-- Protocol Valid
-- Remote Packet Count
-- RF RSSI
-
-The Diagnostic section contains **Wi-Fi RSSI**, which is sampled directly from
-the ESP32 every 30 seconds. `RF RSSI` is different: it is the nRF receiver's
-signal measurement for the most recently received RF packet.
-
-RX messages are deliberately not retained. After Home Assistant or its MQTT
-integration restarts, RX values may remain unknown until the next remote button
-press.
 
 ## Sending a payload from Home Assistant
 
@@ -322,8 +348,9 @@ the complete `payload` into a TX JSON object and add a suitable `repeat` value:
 }
 ```
 
-The nRF forwards the first complete packet of a physical burst to the ESP32.
-The remaining duplicate packets are suppressed on the hardware UART. The nRF's
+The nRF forwards the first packet after a radio gap for raw diagnostics. For
+Gdansk it also forwards the first CRC-valid packet of each distinct press
+as soon as it arrives, even when successive presses have no gap. The nRF's
 red LED remains illuminated during the complete RF burst because every received
 duplicate extends its LED timeout; this does not mean MQTT publication is
 delayed.
@@ -353,7 +380,7 @@ Its `DUMP_RX`, `DUMP_RX_ALL`, and `DUMP_RX_STOP` commands are documented in
 
 Requirements:
 
-- ESP32 Arduino core 3.3.11
+- ESP32 Arduino core 3.3.12
 - ArduinoJson 7.x
 - PubSubClient 2.8
 
@@ -397,8 +424,9 @@ AI_AGENT_RF_REVERSE_ENGINEERING_GUIDE.md
 ## Important limitations
 
 > [!IMPORTANT]
-> - Only one RF protocol is active for reception at a time. A successful TX
->   command selects that protocol until another TX command changes it.
+> - The modem listens on one channel at a time. It alternates channels during
+>   RF Learning and while a 2ANO4 profile is enrolled. Outside scanning, it
+>   listens on the protocol selected by the last transmission.
 > - Unknown remotes may use a different RF address, profile, CRC, pairing value,
 >   or complete long frame. Capture and validate them before transmitting.
 > - RF transmission must comply with the laws and band rules applicable in your

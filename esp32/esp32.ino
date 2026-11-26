@@ -16,6 +16,7 @@
 #include <string.h>
 
 #include "config.h"
+#include "home_assistant.h"
 #include "web_ui.h"
 
 using namespace GatewayConfig;
@@ -40,8 +41,8 @@ bool uartLineOverflow = false;
 
 uint32_t lastWifiAttemptMs = 0;
 uint32_t lastMqttAttemptMs = 0;
-uint32_t nrfBusyUntilMs = 0;
-bool discoveryPending = false;
+int64_t nrfBusyUntilUs = 0;
+SemaphoreHandle_t txMutex;
 bool rssiPending = false;
 bool wifiConnectionReported = false;
 int latestRssi = 0;
@@ -141,53 +142,6 @@ void sendApiError(int status, const char *message) {
   sendJsonDocument(status, document);
 }
 
-uint32_t getBitsMsb(const uint8_t *bytes, unsigned offset, unsigned count) {
-  uint32_t result = 0;
-  for (unsigned index = 0; index < count; ++index) {
-    const unsigned bit = offset + index;
-    result = (result << 1) |
-             ((bytes[bit / 8] >> (7 - (bit % 8))) & 1U);
-  }
-  return result;
-}
-
-uint16_t crcFeedBit(uint16_t crc, uint8_t bit) {
-  const bool feedback = ((crc >> 15) & 1U) ^ (bit & 1U);
-  crc = uint16_t(crc << 1);
-  if (feedback) crc ^= 0x1021;
-  return crc;
-}
-
-uint16_t protocolCrc(const uint8_t address[5], const uint8_t payload[10]) {
-  uint16_t crc = 0xFFFF;
-  for (size_t byte = 0; byte < 5; ++byte)
-    for (int bit = 7; bit >= 0; --bit)
-      crc = crcFeedBit(crc, (address[byte] >> bit) & 1U);
-
-  // PCF: length=12, PID=2, NO_ACK=1 -> 001100101.
-  constexpr uint16_t pcf = 0b001100101;
-  for (int bit = 8; bit >= 0; --bit)
-    crc = crcFeedBit(crc, (pcf >> bit) & 1U);
-
-  for (size_t byte = 0; byte < 10; ++byte)
-    for (int bit = 7; bit >= 0; --bit)
-      crc = crcFeedBit(crc, (payload[byte] >> bit) & 1U);
-  return crc ^ 0xB294;
-}
-
-const char *actionName(uint16_t action) {
-  switch (action) {
-    case 0x11B1: return "ON";
-    case 0x11B2: return "OFF";
-    case 0x11B3: return "BRIGHT_UP";
-    case 0x11B4: return "BRIGHT_DOWN";
-    case 0x11B5: return "WARM";
-    case 0x11B6: return "COLD";
-    case 0x11BD: return "DEFAULT";
-    default: return "OTHER";
-  }
-}
-
 void queueRxJson(const char *json, size_t length) {
   if (length >= RX_JSON_MAX) return;
   if (rxQueueCount == RX_QUEUE_DEPTH) {
@@ -239,145 +193,6 @@ void flushRxQueue() {
     --rxQueueCount;
     mqtt.loop();
   }
-}
-
-void addDiscoveryMetadata(JsonDocument &document) {
-  JsonObject device = document["device"].to<JsonObject>();
-  JsonArray identifiers = device["identifiers"].to<JsonArray>();
-  identifiers.add(HA_DEVICE_ID);
-  device["name"] = DEVICE_NAME;
-  device["manufacturer"] = DEVICE_MANUFACTURER;
-  device["model"] = DEVICE_MODEL;
-  device["sw_version"] = FIRMWARE_VERSION;
-
-  JsonObject origin = document["origin"].to<JsonObject>();
-  origin["name"] = DEVICE_MANUFACTURER;
-  origin["sw_version"] = FIRMWARE_VERSION;
-}
-
-bool publishDiscoveryDocument(const char *topic, JsonDocument &document) {
-  const size_t length = measureJson(document);
-  if (!length || !mqtt.beginPublish(topic, unsigned(length), true)) return false;
-  const size_t written = serializeJson(document, mqtt);
-  return written == length && mqtt.endPublish();
-}
-
-JsonObject addRxDiagnosticSensor(JsonObject components,
-                                 const char *componentId,
-                                 const char *name,
-                                 const char *uniqueId,
-                                 const char *field) {
-  JsonObject sensor = components[componentId].to<JsonObject>();
-  sensor["platform"] = "sensor";
-  sensor["name"] = name;
-  sensor["unique_id"] = uniqueId;
-  sensor["state_topic"] = MQTT_RX_TOPIC;
-  sensor["value_template"] = String("{{ value_json.") + field + " }}";
-  return sensor;
-}
-
-bool publishHomeAssistantDiscovery() {
-  if (!HA_DISCOVERY_ENABLED || !mqtt.connected()) return true;
-
-  JsonDocument discovery;
-  addDiscoveryMetadata(discovery);
-  discovery["availability_topic"] = MQTT_AVAILABILITY_TOPIC;
-  discovery["payload_available"] = "online";
-  discovery["payload_not_available"] = "offline";
-
-  JsonObject components = discovery["components"].to<JsonObject>();
-  JsonObject rssi = components["wifi_rssi"].to<JsonObject>();
-  rssi["platform"] = "sensor";
-  rssi["name"] = "Wi-Fi RSSI";
-  rssi["unique_id"] = "inspire_gateway_rssi";
-  rssi["state_topic"] = MQTT_RSSI_TOPIC;
-  rssi["device_class"] = "signal_strength";
-  rssi["state_class"] = "measurement";
-  rssi["unit_of_measurement"] = "dBm";
-  rssi["icon"] = "mdi:signal";
-  rssi["entity_category"] = "diagnostic";
-
-  JsonObject rxAddress = components["rx_address"].to<JsonObject>();
-  rxAddress["platform"] = "sensor";
-  rxAddress["name"] = "Address";
-  rxAddress["unique_id"] = "inspire_gateway_rx_address";
-  rxAddress["state_topic"] = MQTT_RX_TOPIC;
-  rxAddress["value_template"] = "{{ value_json.address }}";
-  rxAddress["icon"] = "mdi:identifier";
-
-  JsonObject rxProtocol = components["rx_protocol"].to<JsonObject>();
-  rxProtocol["platform"] = "sensor";
-  rxProtocol["name"] = "Protocol";
-  rxProtocol["unique_id"] = "inspire_gateway_rx_protocol";
-  rxProtocol["state_topic"] = MQTT_RX_TOPIC;
-  rxProtocol["value_template"] = "{{ value_json.protocol }}";
-  rxProtocol["icon"] = "mdi:access-point";
-
-  JsonObject rxRssi = components["rx_rssi"].to<JsonObject>();
-  rxRssi["platform"] = "sensor";
-  rxRssi["name"] = "RF RSSI";
-  rxRssi["unique_id"] = "inspire_gateway_rx_rssi";
-  rxRssi["state_topic"] = MQTT_RX_TOPIC;
-  rxRssi["value_template"] = "{{ value_json.rssi }}";
-  rxRssi["device_class"] = "signal_strength";
-  rxRssi["state_class"] = "measurement";
-  rxRssi["unit_of_measurement"] = "dBm";
-  rxRssi["icon"] = "mdi:signal-distance-variant";
-
-  JsonObject rxPayload = components["rx_payload"].to<JsonObject>();
-  rxPayload["platform"] = "sensor";
-  rxPayload["name"] = "Payload";
-  rxPayload["unique_id"] = "inspire_gateway_rx_payload";
-  rxPayload["state_topic"] = MQTT_RX_TOPIC;
-  rxPayload["value_template"] = "{{ value_json.payload }}";
-  rxPayload["icon"] = "mdi:code-json";
-
-  addRxDiagnosticSensor(components, "rx_length", "Payload Length",
-                        "inspire_gateway_rx_length",
-                        "length");
-  addRxDiagnosticSensor(components, "rx_protocol_valid", "Protocol Valid",
-                        "inspire_gateway_rx_protocol_valid",
-                        "protocol_valid");
-  addRxDiagnosticSensor(components, "rx_prefix", "Prefix",
-                        "inspire_gateway_rx_prefix",
-                        "prefix");
-  addRxDiagnosticSensor(components, "rx_action", "Action",
-                        "inspire_gateway_rx_action",
-                        "action");
-  addRxDiagnosticSensor(components, "rx_button", "Button",
-                        "inspire_gateway_rx_button",
-                        "button");
-  addRxDiagnosticSensor(components, "rx_counter", "Counter",
-                        "inspire_gateway_rx_counter",
-                        "counter");
-  addRxDiagnosticSensor(components, "rx_remaining", "Remote Packet Count",
-                        "inspire_gateway_rx_remaining",
-                        "remaining");
-  addRxDiagnosticSensor(components, "rx_check", "Check",
-                        "inspire_gateway_rx_check", "check");
-  addRxDiagnosticSensor(components, "rx_crc_received", "Received CRC",
-                        "inspire_gateway_rx_crc_received",
-                        "crc_received");
-  addRxDiagnosticSensor(components, "rx_crc_calculated", "Calculated CRC",
-                        "inspire_gateway_rx_crc_calculated",
-                        "crc_calculated");
-
-  // Platform-only components remove entities published by older firmware.
-  // Publish them once, then omit them from the authoritative device document.
-  JsonObject removedRemote = components["remote"].to<JsonObject>();
-  removedRemote["platform"] = "event";
-  JsonObject removedS1 = components["rx_s1"].to<JsonObject>();
-  removedS1["platform"] = "sensor";
-  JsonObject removedLastRx = components["last_rx"].to<JsonObject>();
-  removedLastRx["platform"] = "sensor";
-  if (!publishDiscoveryDocument(HA_DEVICE_DISCOVERY_TOPIC, discovery)) return false;
-  components.remove("remote");
-  components.remove("rx_s1");
-  components.remove("last_rx");
-  if (!publishDiscoveryDocument(HA_DEVICE_DISCOVERY_TOPIC, discovery)) return false;
-
-  if (Serial) Serial.println("Home Assistant discovery published");
-  return true;
 }
 
 void publishRssiIfNeeded() {
@@ -463,24 +278,15 @@ void handleNrfLine(char *line) {
   const bool protocolShape = protocolText &&
                              !strcmp(protocolText, "gdansk_inspire") &&
                              payloadLength == 12 && s1 == 5;
-  const uint16_t receivedCrc = protocolShape
-                                   ? uint16_t(payload[10] << 8) | payload[11]
-                                   : 0;
-  const uint16_t calculatedCrc = protocolShape ? protocolCrc(address, payload) : 0;
-  const bool crcOk = protocolShape && receivedCrc == calculatedCrc;
+  const auto frame = protocolShape ? Gdansk::decode(address, payload) : Gdansk::Fields{};
+  const bool crcOk = protocolShape && frame.valid();
 
-  uint32_t prefix = 0;
-  uint16_t action = 0;
-  uint8_t counter = 0;
-  uint16_t remaining = 0;
-  uint16_t check = 0;
-  if (protocolShape) {
-    prefix = getBitsMsb(payload, 0, 32);
-    action = uint16_t(getBitsMsb(payload, 32, 13));
-    counter = uint8_t(getBitsMsb(payload, 45, 8));
-    remaining = uint16_t(getBitsMsb(payload, 56, 13));
-    check = uint16_t(getBitsMsb(payload, 69, 11));
-  }
+  // The 2ANO4 modem has already checked the fixed 107-byte frame prefix.
+  // Only the documented address and exact action tokens identify this codebook.
+  const bool longShape = protocolText && !strcmp(protocolText, LongFrame::Protocol) &&
+                         payloadLength == 8 && s1 == 0 && !memcmp(address, LongFrame::Address, 5);
+  const auto longAction = longShape ? Learning::longCommand(payload) : Gdansk::Other;
+  const bool longValid = longAction != Gdansk::Other;
 
   JsonDocument document;
   document["protocol"] = protocolText ? protocolText : "unknown";
@@ -489,25 +295,26 @@ void handleNrfLine(char *line) {
   document["length"] = payloadLength;
   document["s1"] = s1;
   document["payload"] = payloadText;
-  document["protocol_valid"] = crcOk;
-  document["event_type"] = protocolShape ? actionName(action) : "OTHER";
+  document["protocol_valid"] = crcOk || longValid;
+  document["event_type"] = Gdansk::names[protocolShape ? frame.command : longAction];
+  if (longValid) document["button"] = Gdansk::names[longAction];
   if (protocolShape) {
     char prefixHex[9];
     char actionHex[7];
     char checkHex[6];
-    snprintf(prefixHex, sizeof(prefixHex), "%08lX", (unsigned long)prefix);
-    snprintf(actionHex, sizeof(actionHex), "0x%04X", action);
-    snprintf(checkHex, sizeof(checkHex), "0x%03X", check);
+    snprintf(prefixHex, sizeof(prefixHex), "%08lX", (unsigned long)frame.prefix);
+    snprintf(actionHex, sizeof(actionHex), "0x%04X", frame.action);
+    snprintf(checkHex, sizeof(checkHex), "0x%03X", frame.check);
     document["prefix"] = prefixHex;
     document["action"] = actionHex;
-    document["button"] = actionName(action);
-    document["counter"] = counter;
-    document["remaining"] = remaining;
+    document["button"] = Gdansk::names[frame.command];
+    document["counter"] = frame.counter;
+    document["remaining"] = frame.remaining;
     document["check"] = checkHex;
     char receivedCrcHex[7];
     char calculatedCrcHex[7];
-    snprintf(receivedCrcHex, sizeof(receivedCrcHex), "%04X", receivedCrc);
-    snprintf(calculatedCrcHex, sizeof(calculatedCrcHex), "%04X", calculatedCrc);
+    snprintf(receivedCrcHex, sizeof(receivedCrcHex), "%04X", frame.receivedCrc);
+    snprintf(calculatedCrcHex, sizeof(calculatedCrcHex), "%04X", frame.calculatedCrc);
     document["crc_received"] = receivedCrcHex;
     document["crc_calculated"] = calculatedCrcHex;
   }
@@ -522,6 +329,11 @@ void handleNrfLine(char *line) {
     ++lastRxSequence;
     portEXIT_CRITICAL(&lastRxMux);
     publishOrQueueRx(json, jsonLength);
+  }
+  if (HA_DISCOVERY_ENABLED) {
+    HomeAssistant::sampleRf(rssi);
+    if (crcOk) HomeAssistant::receive(address, payload, frame, rssi);
+    else if (longValid) HomeAssistant::receiveLong(address, payload, rssi);
   }
 }
 
@@ -555,6 +367,11 @@ bool processTxJson(const uint8_t *input, size_t inputLength, String &message) {
   const char *address = document["address"] | static_cast<const char *>(nullptr);
   const char *payload = document["payload"] | static_cast<const char *>(nullptr);
   const int repeat = document["repeat"] | 0;
+  return transmitRf(protocol, address, repeat, payload, message);
+}
+
+bool transmitRf(const char *protocol, const char *address, int repeat,
+                const char *payload, String &message) {
   if (!isSafeProtocolName(protocol) ||
       !isExactHex(address, 10) ||
       !payload || strlen(payload) < 2 || strlen(payload) > 376 ||
@@ -564,7 +381,12 @@ bool processTxJson(const uint8_t *input, size_t inputLength, String &message) {
     return false;
   }
 
-  if (int32_t(millis() - nrfBusyUntilMs) < 0) {
+  if (!txMutex || !xSemaphoreTake(txMutex, 0)) {
+    message = "nRF transmitter is still busy";
+    return false;
+  }
+  if (esp_timer_get_time() < nrfBusyUntilUs) {
+    xSemaphoreGive(txMutex);
     message = "nRF transmitter is still busy";
     return false;
   }
@@ -574,10 +396,15 @@ bool processTxJson(const uint8_t *input, size_t inputLength, String &message) {
       "TX protocol=%s address=%s repeat=%d payload=%s\n",
       protocol, address, repeat, payload);
   if (written <= 0 || written >= int(sizeof(command))) {
+    xSemaphoreGive(txMutex);
     message = "Generated nRF command is too long";
     return false;
   }
-  Serial1.write(reinterpret_cast<const uint8_t *>(command), size_t(written));
+  if (Serial1.write(reinterpret_cast<const uint8_t *>(command), written) != size_t(written)) {
+    xSemaphoreGive(txMutex);
+    message = "Incomplete nRF UART write";
+    return false;
+  }
   if (Serial) {
     Serial.print("Sent to nRF: ");
     Serial.print(command);
@@ -588,20 +415,17 @@ bool processTxJson(const uint8_t *input, size_t inputLength, String &message) {
   const uint32_t intervalNs = !strcmp(protocol, "2ANO4-25W2R4G")
                                   ? 3406250UL
                                   : 3906250UL;
-  nrfBusyUntilMs = millis() +
-      uint32_t((uint64_t(repeat) * intervalNs) / 1000000ULL) + 10;
+  nrfBusyUntilUs = esp_timer_get_time() + uint64_t(repeat) * intervalNs / 1000 + 10000;
+  xSemaphoreGive(txMutex);
   message = "RF command accepted";
   return true;
 }
 
 void mqttCallback(char *topic, byte *input, unsigned int inputLength) {
-  if (!strcmp(topic, HA_STATUS_TOPIC)) {
-    if (inputLength == 6 && !memcmp(input, "online", 6))
-      discoveryPending = true;
+  if (strcmp(topic, MQTT_TX_TOPIC)) {
+    if (HA_DISCOVERY_ENABLED) HomeAssistant::message(topic, input, inputLength);
     return;
   }
-  if (strcmp(topic, MQTT_TX_TOPIC)) return;
-
   String message;
   if (!processTxJson(input, inputLength, message) && Serial) {
     Serial.print("Rejected MQTT TX: ");
@@ -658,7 +482,12 @@ void handleApiStatus() {
   } else {
     rx["last_age_ms"] = nullptr;
   }
-  document["nrf_busy"] = int32_t(millis() - nrfBusyUntilMs) < 0;
+  bool busy = true;
+  if (txMutex && xSemaphoreTake(txMutex, 0)) {
+    busy = esp_timer_get_time() < nrfBusyUntilUs;
+    xSemaphoreGive(txMutex);
+  }
+  document["nrf_busy"] = busy;
   String body;
   serializeJson(document, body);
   if (rxSnapshotLength && body.endsWith("}")) {
@@ -830,8 +659,8 @@ void connectWifiIfNeeded() {
 
 void makeClientId(char *output, size_t capacity) {
   uint64_t mac = ESP.getEfuseMac();
-  snprintf(output, capacity, "%s-%06llX", MQTT_CLIENT_ID_PREFIX,
-           (unsigned long long)(mac & 0xFFFFFFULL));
+  snprintf(output, capacity, "%s-%012llX", MQTT_CLIENT_ID_PREFIX,
+           (unsigned long long)mac);
 }
 
 void connectMqttIfNeeded() {
@@ -857,10 +686,12 @@ void connectMqttIfNeeded() {
       Serial.printf("MQTT connection failed, state=%d\n", mqtt.state());
     return;
   }
-  mqtt.publish(MQTT_AVAILABILITY_TOPIC, "online", true);
-  mqtt.subscribe(MQTT_TX_TOPIC, 1);
-  if (HA_DISCOVERY_ENABLED) mqtt.subscribe(HA_STATUS_TOPIC, 0);
-  discoveryPending = HA_DISCOVERY_ENABLED;
+  if (!mqtt.subscribe(MQTT_TX_TOPIC, 1) ||
+      (HA_DISCOVERY_ENABLED && !HomeAssistant::connected()) ||
+      !mqtt.publish(MQTT_AVAILABILITY_TOPIC, "online", true)) {
+    networkClient.stop(); // Unexpected close delivers the offline Will.
+    return;
+  }
   lastRssiSampleMs = 0;
   sampleWifiRssiIfNeeded();
   if (Serial) Serial.println("MQTT connected");
@@ -883,9 +714,28 @@ void setup() {
   mqtt.setCallback(mqttCallback);
   mqtt.setBufferSize(MQTT_BUFFER_BYTES);
   mqtt.setKeepAlive(MQTT_KEEPALIVE_SECONDS);
+  txMutex = xSemaphoreCreateMutex();
+  if (HA_DISCOVERY_ENABLED) HomeAssistant::begin(mqtt, transmitRf);
   configureWebServer();
   xTaskCreate(webServerTask, "web-server", 8192, nullptr, 1, nullptr);
   connectWifiIfNeeded();
+}
+
+void updateReceiveScan() {
+  // Repeat the desired mode so a separately rebooted modem recovers it.
+  static int lastMode = -1;
+  static uint32_t lastUpdate = 0;
+  const int mode = HomeAssistant::scanRequested();
+  if (mode == lastMode && uint32_t(millis() - lastUpdate) < 10000) return;
+  if (!txMutex || !xSemaphoreTake(txMutex, 0)) return;
+  if (esp_timer_get_time() >= nrfBusyUntilUs) {
+    const char *command = mode ? "SCAN ON\n" : "SCAN OFF\n";
+    if (Serial1.print(command) == strlen(command)) {
+      lastMode = mode;
+      lastUpdate = millis();
+    }
+  }
+  xSemaphoreGive(txMutex);
 }
 
 void loop() {
@@ -895,10 +745,12 @@ void loop() {
   sampleWifiRssiIfNeeded();
   if (mqtt.connected()) {
     mqtt.loop();
-    if (discoveryPending && publishHomeAssistantDiscovery())
-      discoveryPending = false;
     publishRssiIfNeeded();
     flushRxQueue();
+  }
+  if (HA_DISCOVERY_ENABLED) {
+    HomeAssistant::tick();
+    updateReceiveScan();
   }
   if (restartAtMs && int32_t(millis() - restartAtMs) >= 0) ESP.restart();
   delay(1);

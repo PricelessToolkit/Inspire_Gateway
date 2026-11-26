@@ -59,6 +59,9 @@ because the profile and CRC differ.
 
 RF address: `4E22C32B40`
 
+For Home Assistant, enable **RF Learning** and tap the seven buttons to add
+**Inspire 2ANO4**. The commands below are also available for manual replay.
+
 ```text
 # ON
 TX protocol=2ANO4-25W2R4G address=4E22C32B40 repeat=150 payload=38103B2650AB2B39
